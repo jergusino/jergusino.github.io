@@ -8,7 +8,8 @@
   "workers_dev": true,
   "triggers": { "crons": ["17 * * * *"] },
   "d1_databases": [
-    { "binding": "DB", "database_name": "newsletter-signups", "database_id": "9bf14243-b6ec-4a55-b522-ad196aa045f7" }
+    { "binding": "DB", "database_name": "newsletter-signups", "database_id": "9bf14243-b6ec-4a55-b522-ad196aa045f7" },
+    { "binding": "TALLY_DB", "database_name": "tally-waitlist", "database_id": "1c8052c2-51f2-4bea-a0b4-8ebdc7c10afe", "migrations_dir": "migrations-tally" }
   ],
   "vars": {
     "SITE": "https://jergusino.com",

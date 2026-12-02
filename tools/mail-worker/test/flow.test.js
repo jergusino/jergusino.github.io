@@ -78,3 +78,20 @@ test('order mail', async () => {
   const r = await post('/order', { poster: 'Mars', size: 'A3', qty: '2', name: 'Test', email: 'test@jergusino.com', street: 'Ulica 1', zip: '81101', city: 'Bratislava', country: 'Slovensko', consent: 'on' });
   assert.deepEqual(r, { ok: true });
 });
+
+// Needs TOKEN_SECRET=local in .dev.vars (see README).
+test('tally: subscribe -> confirm -> repeat is a no-op -> unsubscribe', async () => {
+  const email = `tally+${Date.now()}@jergusino.com`, list = 'tally-wishlist';
+  assert.deepEqual(await post('/subscribe', { email, consent: 'on', list, source: 'test' }), { ok: true });
+  const t = mailText().match(/\/confirm\?t=([A-Za-z0-9_-]+)/)[1];
+  assert.equal((await fetch(`${BASE}/confirm?t=${t}`)).status, 200);
+  assert.equal((await fetch(BASE + '/confirm', form({ t }))).status, 200);
+  assert.equal((await fetch(BASE + '/confirm', form({ t }))).status, 410);
+  const n = sent.length;
+  assert.deepEqual(await post('/subscribe', { email, consent: 'on', list }), { ok: true });
+  assert.equal(sent.length, n);                                  // already on the waitlist: no mail
+  const s = (await import('node:crypto')).createHmac('sha256', 'local').update(email + '\n' + list).digest('base64url');
+  assert.equal((await fetch(`${BASE}/unsubscribe?e=${encodeURIComponent(email)}&l=${list}&s=${s}`, form({}))).status, 200);
+  assert.deepEqual(await post('/subscribe', { email, consent: 'on', list }), { ok: true });
+  assert.equal(sent.length, n + 1);                              // gone from the waitlist: new confirm mail
+});

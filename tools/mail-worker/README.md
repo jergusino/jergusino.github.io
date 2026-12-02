@@ -7,7 +7,7 @@ Runs at **https://api.jergusino.com** (also `jergusino-mail.jergus-golian.worker
 | What | Where |
 |---|---|
 | Code | `src/index.js` (one file, no dependencies) |
-| Data | D1 database `newsletter-signups`: tables `subscribers` (confirmed + legacy rows) and `pending` (waiting for the confirm click) |
+| Data | D1 `newsletter-signups` (binding `DB`): `subscribers`, `pending`. D1 `tally-waitlist` (binding `TALLY_DB`): `waitlist` (confirmed) and `pending`, for list `tally-wishlist` only |
 | Mail | Cloudflare Email Service binding `EMAIL`, sent from `noreply@jergusino.com` |
 | Owner inbox | `mail@jergusino.com` (Email Routing forwards it) |
 
@@ -17,7 +17,7 @@ Runs at **https://api.jergusino.com** (also `jergusino-mail.jergus-golian.worker
 |---|---|
 | `POST /subscribe` | Fields: `email`, `list` (`newsletter`, `font-tool`, `palette-pack`, `tally-wishlist`), `consent=on`, optional `consent_text` (the exact wording the form showed), `source`, `website` (honeypot, leave empty). Saves a pending signup and mails a confirm link. Answers `{ "ok": true }` or `{ "ok": false, "error": "…" }` |
 | `GET /confirm?t=…` | Page with a **Potvrdiť** button. A plain GET never confirms, so mail scanners that open links can't sign people up |
-| `POST /confirm` | Moves the signup into `subscribers` with `confirmed_at`. Links are single-use and expire after 48 hours |
+| `POST /confirm` | Moves the signup into `subscribers` (Tally: `waitlist`). Links are single-use and expire after 48 hours |
 | `GET/POST /unsubscribe?e=…&l=…&s=…` | Signed unsubscribe link (HMAC with `TOKEN_SECRET`). GET shows a button, POST deletes the address from that list. `unsubscribeUrl()` in `src/index.js` builds the link |
 | `POST /order` | Same fields as the old Apps Script: mails one summary to `mail@jergusino.com`, reply goes to the customer. Nothing is stored |
 | cron, hourly | Deletes pending signups older than 48 hours (promised on `/sukromie/`) |
@@ -63,7 +63,7 @@ npm test                                              # in a second terminal
 Dashboard → Storage & Databases → D1 → `newsletter-signups` → Console:
 
 ```sql
-SELECT email, list, confirmed_at FROM subscribers WHERE confirmed_at IS NOT NULL ORDER BY list, confirmed_at;
+SELECT email, list, signed_up_at FROM subscribers ORDER BY list, signed_up_at;
 ```
 
-Rows with an empty `confirmed_at` are older signups from before double opt-in. They were never confirmed; don't mail them until they sign up again.
+`subscribers` keeps no confirm date, source or consent wording (columns removed 2026-12-02), so signups from before double opt-in can't be told apart from confirmed ones.

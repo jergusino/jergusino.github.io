@@ -11,7 +11,7 @@
  *   GET  /                   health check
  *   cron (hourly)            deletes pending signups older than 48 h (promise on /sukromie/)
  *
- * Bindings: DB (D1 newsletter-signups). Vars: SITE, API, FROM, OWNER. Optional MAIL_API_URL (tests only).
+ * Bindings: DB (D1 newsletter-signups), TALLY_DB (D1 tally-waitlist: everything for list tally-wishlist). Vars: SITE, API, FROM, OWNER. Optional MAIL_API_URL (tests only).
  * Secrets: BREVO_API_KEY (sends mail via Brevo's transactional API), TOKEN_SECRET (signs unsubscribe links).
  */
 
@@ -55,6 +55,10 @@ export const LISTS = {
   },
 };
 
+// Tally signups live in their own database; every other list is in DB.
+const isTally = list => list === 'tally-wishlist';
+const dbFor = (env, list) => (isTally(list) ? env.TALLY_DB : env.DB);
+
 const PENDING_HOURS = 48;
 const RESEND_MINUTES = 10;           // same address + list: no second confirm mail within this window
 const ORDER_MAX = { poster: 120, size: 10, qty: 3, name: 120, email: 160, phone: 40, street: 160, zip: 20, city: 80, country: 60, note: 600 };
@@ -96,8 +100,10 @@ export default {
   },
 
   async scheduled(event, env) {
-    const r = await env.DB.prepare('DELETE FROM pending WHERE signed_up_at < ?').bind(stamp(-PENDING_HOURS * 3600e3)).run();
-    console.log('expired pending removed:', r.meta.changes);
+    for (const db of [env.DB, env.TALLY_DB]) {
+      const r = await db.prepare('DELETE FROM pending WHERE signed_up_at < ?').bind(stamp(-PENDING_HOURS * 3600e3)).run();
+      console.log('expired pending removed:', r.meta.changes);
+    }
   },
 };
 
@@ -114,8 +120,10 @@ async function subscribe(p, env) {
   const source = clean(p.source, 120) || 'jergusino.com';
   const consent = clean(p.consent_text, 300) || cfg.consent;          // the wording the form showed, if sent
 
-  const db = env.DB;
-  const done = await db.prepare('SELECT 1 FROM subscribers WHERE email = ? AND list = ? AND confirmed_at IS NOT NULL').bind(email, list).first();
+  const db = dbFor(env, list);
+  const done = isTally(list)
+    ? await db.prepare('SELECT 1 FROM waitlist WHERE email = ?').bind(email).first()
+    : await db.prepare('SELECT 1 FROM subscribers WHERE email = ? AND list = ?').bind(email, list).first();
   if (done) return { ok: true };                                       // already on the list; say nothing more
 
   const recent = await db.prepare('SELECT 1 FROM pending WHERE email = ? AND list = ? AND signed_up_at > ?')
@@ -167,8 +175,13 @@ async function subscribe(p, env) {
 
 async function findPending(token, env) {
   if (!token || !/^[A-Za-z0-9_-]{20,64}$/.test(token)) return null;
-  return env.DB.prepare('SELECT * FROM pending WHERE token = ? AND signed_up_at > ?')
-    .bind(await sha256(token), stamp(-PENDING_HOURS * 3600e3)).first();
+  const hash = await sha256(token), since = stamp(-PENDING_HOURS * 3600e3);
+  // DB second: it can still hold Tally rows from before the move to TALLY_DB
+  for (const db of [env.TALLY_DB, env.DB]) {
+    const row = await db.prepare('SELECT * FROM pending WHERE token = ? AND signed_up_at > ?').bind(hash, since).first();
+    if (row) return { ...row, db };
+  }
+  return null;
 }
 
 async function confirmPage(token, env) {
@@ -185,14 +198,17 @@ async function confirmPage(token, env) {
 async function confirm(token, env) {
   const row = await findPending(token, env);
   if (!row) return expired(env);
-  const db = env.DB;
+  const db = row.db;
   const now = stamp();
-  await db.batch([
-    // a legacy unconfirmed row for the same address + list gets confirmed instead of duplicated
-    db.prepare(`INSERT INTO subscribers (email, list, source, consent, signed_up_at, confirmed_at) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (email, list) DO UPDATE SET source = excluded.source, consent = excluded.consent,
-                signed_up_at = excluded.signed_up_at, confirmed_at = excluded.confirmed_at`)
-      .bind(row.email, row.list, row.source, row.consent, row.signed_up_at, now),
+  if (isTally(row.list)) {
+    await env.TALLY_DB.prepare(`INSERT INTO waitlist (id, email, time)
+        SELECT (SELECT COALESCE(MAX(id), 0) + 1 FROM waitlist), ?, ? WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE email = ?)`)
+      .bind(row.email, now, row.email).run();
+    await db.prepare('DELETE FROM pending WHERE id = ?').bind(row.id).run();
+  } else await db.batch([
+    db.prepare(`INSERT INTO subscribers (email, list, signed_up_at) VALUES (?, ?, ?)
+                ON CONFLICT (email, list) DO UPDATE SET signed_up_at = excluded.signed_up_at`)
+      .bind(row.email, row.list, row.signed_up_at),
     db.prepare('DELETE FROM pending WHERE id = ?').bind(row.id),
   ]);
   const cfg = LISTS[row.list] || LISTS.newsletter;
@@ -260,9 +276,12 @@ async function unsubscribePage(q, env) {
 async function unsubscribe(p, env) {
   const ok = await checkUnsub(p, env);
   if (!ok) return page(env, 'Neplatný odkaz', '<h1>Odkaz nefunguje.</h1>', 400);
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM subscribers WHERE email = ? AND list = ?').bind(ok.email, ok.list),
-    env.DB.prepare('DELETE FROM pending WHERE email = ? AND list = ?').bind(ok.email, ok.list),
+  const db = dbFor(env, ok.list);
+  await db.batch([
+    isTally(ok.list)
+      ? db.prepare('DELETE FROM waitlist WHERE email = ?').bind(ok.email)
+      : db.prepare('DELETE FROM subscribers WHERE email = ? AND list = ?').bind(ok.email, ok.list),
+    db.prepare('DELETE FROM pending WHERE email = ? AND list = ?').bind(ok.email, ok.list),
   ]);
   return page(env, 'Odhlásené', '<h1>Odhlásené.</h1><p>Adresu som zmazal. Už ti nič nepošlem.</p>');
 }
