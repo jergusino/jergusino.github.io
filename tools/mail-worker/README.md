@@ -18,9 +18,10 @@ Runs at **https://api.jergusino.com** (also `jergusino-mail.jergus-golian.worker
 | `POST /subscribe` | Fields: `email`, `list` (`newsletter`, `font-tool`, `palette-pack`, `tally-wishlist`), `consent=on`, optional `consent_text` (the exact wording the form showed), `source`, `website` (honeypot, leave empty). Saves a pending signup and mails a confirm link. Answers `{ "ok": true }` or `{ "ok": false, "error": "…" }` |
 | `GET /confirm?t=…` | Page with a **Potvrdiť** button. A plain GET never confirms, so mail scanners that open links can't sign people up |
 | `POST /confirm` | Moves the signup into `subscribers` (Tally: `waitlist`). Links are single-use and expire after 48 hours |
-| `GET/POST /unsubscribe?e=…&l=…&s=…` | Signed unsubscribe link (HMAC with `TOKEN_SECRET`). GET shows a button, POST deletes the address from that list. `unsubscribeUrl()` in `src/index.js` builds the link |
+| `GET/POST /unsubscribe?e=…&l=…&s=…` | Signed unsubscribe link (HMAC with `TOKEN_SECRET`). GET shows a button, POST deletes the address from that list. `unsubscribeUrl()` in `src/index.js` builds the link. Freebie mails also carry `List-Unsubscribe` + `List-Unsubscribe-Post` (RFC 8058), so Gmail shows its own Unsubscribe button |
 | `POST /order` | Same fields as the old Apps Script: mails one summary to `mail@jergusino.com`, reply goes to the customer. Nothing is stored |
 | cron, hourly | Deletes pending signups older than 48 hours (promised on `/sukromie/`) |
+| email, `mail@jergusino.com` | Email Routing sends every mail for `mail@` to the Worker (rule action "Send to Worker"). It is always forwarded to `INBOX` (Gmail) with header `X-Jergusino-Unsubscribe`. If the reply's own first line is only "odhlásiť", "unsubscribe", "stop", "zrušiť odber" (or Gmail's mailto unsubscribe, subject `odhlasit`), the sender is deleted from every list in both databases and gets an "Odhlásené" mail, Bcc the owner |
 
 Form snippet for a signup form on any page:
 

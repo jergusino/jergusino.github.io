@@ -10,8 +10,11 @@
  *   POST /order              order form of /objednavka/ -> one summary mail to the owner
  *   GET  /                   health check
  *   cron (hourly)            deletes pending signups older than 48 h (promise on /sukromie/)
+ *   email (mail@jergusino.com) Email Routing hands every inbound mail to this Worker: it is always forwarded to
+ *                            INBOX; a reply that only says "odhlásiť" / "unsubscribe" / "stop" also removes the
+ *                            sender from every list and gets a short "odhlásené" confirmation (owner in Bcc)
  *
- * Bindings: DB (D1 newsletter-signups), TALLY_DB (D1 tally-waitlist: everything for list tally-wishlist). Vars: SITE, API, FROM, OWNER. Optional MAIL_API_URL (tests only).
+ * Bindings: DB (D1 newsletter-signups), TALLY_DB (D1 tally-waitlist: everything for list tally-wishlist). Vars: SITE, API, FROM, OWNER, INBOX (verified Gmail that mail@ forwards to). Optional MAIL_API_URL (tests only).
  * Secrets: BREVO_API_KEY (sends mail via Brevo's transactional API), TOKEN_SECRET (signs unsubscribe links).
  */
 
@@ -98,6 +101,18 @@ export default {
       console.error(err && err.stack || err);
       return json({ ok: false, error: 'server' }, 500, cors);
     }
+  },
+
+  // Inbound mail for mail@jergusino.com. Forwarding always happens, even if the unsubscribe check fails.
+  async email(message, env, ctx) {
+    let note = 'none';
+    try {
+      note = await inboundUnsubscribe(message, env);
+    } catch (err) {
+      console.error('inbound check failed', err && err.stack || err);
+      note = 'error';
+    }
+    await message.forward(env.INBOX, new Headers({ 'X-Jergusino-Unsubscribe': note }));
   },
 
   async scheduled(event, env) {
@@ -231,6 +246,7 @@ async function sendFreebie(env, email, list, cfg) {
   try {
     const unsub = await unsubscribeUrl(env, email, list);
     await sendMail(env, {
+      headers: listUnsubscribeHeaders(env, unsub),
       to: email,
       from: { email: env.FROM, name: 'Jergušino' },
       replyTo: env.OWNER,
@@ -255,6 +271,14 @@ async function sendFreebie(env, email, list, cfg) {
 /** Signed unsubscribe link for an address + list (use it in mails you send to the list). */
 export async function unsubscribeUrl(env, email, list) {
   return `${env.API}/unsubscribe?e=${encodeURIComponent(email)}&l=${encodeURIComponent(list)}&s=${await sign(env, email + '\n' + list)}`;
+}
+
+/** RFC 2369 + RFC 8058 headers: Gmail / Apple Mail show their own "Unsubscribe" button. */
+export function listUnsubscribeHeaders(env, unsub) {
+  return {
+    'List-Unsubscribe': `<${unsub}>, <mailto:${env.OWNER}?subject=odhlasit>`,
+    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+  };
 }
 
 async function checkUnsub(p, env) {
@@ -286,6 +310,99 @@ async function unsubscribe(p, env) {
   ]);
   return page(env, 'Odhlásené', '<h1>Odhlásené.</h1><p>Adresu som zmazal. Už ti nič nepošlem.</p>');
 }
+
+// ── unsubscribe by reply ────────────────────────────────────────────────────────────────
+
+const UNSUB_LINE = /^(prosim\s+)?(odhlas\w*(\s+(sa|ma|mna|ma prosim))?|unsubscribe|unsub|stop|zrusit(\s+odber)?|zrus\w*(\s+odber)?)[\s.!,]*(prosim|dakujem|dik|vdaka)?[\s.!]*$/;
+
+/** Lowercase, no diacritics, single spaces: "Odhlásiť!" -> "odhlasit!". */
+export function fold(s) {
+  return String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/** True when the reply's own text (first non-empty line, above the quote) is only an unsubscribe word. */
+export function isUnsubscribeReply(subject, body) {
+  const first = String(body || '').split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('>'));
+  if (first) return first.length <= 40 && UNSUB_LINE.test(fold(first));
+  // empty body: Gmail's mailto: unsubscribe sends only the subject
+  const subj = fold(String(subject || '').replace(/^((re|odp|aw|fw|fwd)\s*:\s*)+/i, ''));
+  return UNSUB_LINE.test(subj);
+}
+
+async function inboundUnsubscribe(message, env) {
+  const fromHeader = message.headers.get('from') || '';
+  const m = fromHeader.match(/<([^<>\s]+@[^<>\s]+)>/) || fromHeader.match(/([^\s"<>,;]+@[^\s"<>,;]+)/);
+  const email = clean(m ? m[1] : message.from, 160).toLowerCase();
+  if (!EMAIL_RE.test(email) || email.endsWith('@jergusino.com')) return 'none';
+  if (message.rawSize > 2_000_000) return 'none';
+  const raw = await new Response(message.raw).text();
+  const body = plainText(raw);
+  if (!isUnsubscribeReply(message.headers.get('subject'), body)) return 'none';
+
+  const removed = await removeEverywhere(env, email);
+  if (!removed.length) return 'not-subscribed';
+  await sendMail(env, {
+    to: email,
+    bcc: env.OWNER,
+    from: { email: env.FROM, name: 'Jergušino' },
+    replyTo: env.OWNER,
+    subject: 'Odhlásené',
+    text: ['Ahoj,', '', 'odhlásil som ťa, adresu som zmazal zo všetkých zoznamov. Už ti nič nepošlem.', '', `(${removed.map(l => LISTS[l] ? LISTS[l].name : l).join(', ')})`, '', 'Jergušino'].join('\n'),
+  });
+  return 'removed:' + removed.join(',');
+}
+
+/** Deletes an address from every list in both databases. Returns the lists it was on. */
+async function removeEverywhere(env, email) {
+  const lists = new Set();
+  for (const r of (await env.DB.prepare('SELECT list FROM subscribers WHERE email = ? UNION SELECT list FROM pending WHERE email = ?').bind(email, email).all()).results) lists.add(r.list);
+  const t = await env.TALLY_DB.prepare('SELECT 1 FROM waitlist WHERE email = ? UNION SELECT 1 FROM pending WHERE email = ?').bind(email, email).all();
+  if (t.results.length) lists.add('tally-wishlist');
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM subscribers WHERE email = ?').bind(email),
+    env.DB.prepare('DELETE FROM pending WHERE email = ?').bind(email),
+  ]);
+  await env.TALLY_DB.batch([
+    env.TALLY_DB.prepare('DELETE FROM waitlist WHERE email = ?').bind(email),
+    env.TALLY_DB.prepare('DELETE FROM pending WHERE email = ?').bind(email),
+  ]);
+  return [...lists];
+}
+
+/** First text/plain part of a raw MIME message, decoded (base64 / quoted-printable, any charset TextDecoder knows). */
+export function plainText(raw) {
+  const split = raw.search(/\r?\n\r?\n/);
+  const head = split < 0 ? raw : raw.slice(0, split);
+  const body = split < 0 ? '' : raw.slice(split).replace(/^\r?\n\r?\n/, '');
+  const h = unfold(head);
+  const type = (h.match(/^content-type:\s*([^;\r\n]+)/im) || [, 'text/plain'])[1].trim().toLowerCase();
+  if (type.startsWith('multipart/')) {
+    const b = h.match(/boundary="?([^";\r\n]+)"?/i);
+    if (!b) return '';
+    for (const part of body.split('--' + b[1]).slice(1)) {
+      if (part.startsWith('--')) break;
+      const t = plainText(part.replace(/^\r?\n/, ''));
+      if (t) return t;
+    }
+    return '';
+  }
+  if (type !== 'text/plain') return '';
+  const enc = (h.match(/^content-transfer-encoding:\s*([^\s;]+)/im) || [, ''])[1].toLowerCase();
+  const charset = (h.match(/charset="?([^";\s]+)"?/i) || [, 'utf-8'])[1];
+  let bytes;
+  if (enc === 'base64') bytes = Uint8Array.from(atob(body.replace(/\s+/g, '')), c => c.charCodeAt(0));
+  else if (enc === 'quoted-printable') {
+    const s = body.replace(/=\r?\n/g, '');
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '=' && /^[0-9A-F]{2}$/i.test(s.substr(i + 1, 2))) { out.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; }
+      else out.push(s.charCodeAt(i) & 0xff);
+    }
+    bytes = new Uint8Array(out);
+  } else bytes = Uint8Array.from(body, c => c.charCodeAt(0) & 0xff);
+  try { return new TextDecoder(charset).decode(bytes); } catch { return new TextDecoder().decode(bytes); }
+}
+const unfold = h => h.replace(/\r?\n[ \t]+/g, ' ');
 
 // ── order form ──────────────────────────────────────────────────────────────────────────
 
@@ -327,15 +444,17 @@ async function order(p, env) {
 // ── helpers ─────────────────────────────────────────────────────────────────────────────
 
 /** Sends one mail through Brevo's transactional API (free tier). Throws on any non-2xx answer. */
-async function sendMail(env, { to, from, replyTo, subject, text, html }) {
+async function sendMail(env, { to, bcc, from, replyTo, subject, text, html, headers }) {
   const body = {
     sender: { email: from.email, name: from.name },
     to: [{ email: to }],
     subject,
     textContent: text,
-    htmlContent: html,
   };
+  if (html) body.htmlContent = html;
+  if (bcc) body.bcc = [{ email: bcc }];
   if (replyTo) body.replyTo = { email: replyTo };
+  if (headers) body.headers = headers;
   const r = await fetch(env.MAIL_API_URL || 'https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'api-key': env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' },
