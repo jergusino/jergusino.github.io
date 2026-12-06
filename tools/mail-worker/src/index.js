@@ -57,6 +57,7 @@ export const LISTS = {
 
 // Tally signups live in their own database; every other list is in DB.
 const isTally = list => list === 'tally-wishlist';
+const TALLY = { email: 'tally@jergusino.com', name: 'Tally', site: 'https://tally.jergusino.com' };   // sender + site of Tally mails
 const dbFor = (env, list) => (isTally(list) ? env.TALLY_DB : env.DB);
 
 const PENDING_HOURS = 48;
@@ -141,9 +142,9 @@ async function subscribe(p, env) {
   try {
     await sendMail(env, {
       to: email,
-      from: { email: env.FROM, name: 'Jergušino' },
-      replyTo: env.OWNER,
-      subject: list === 'tally-wishlist' ? 'Potvrď e-mail pre Tally' : 'Potvrď prihlásenie',
+      from: isTally(list) ? TALLY : { email: env.FROM, name: 'Jergušino' },
+      replyTo: env.OWNER,                                              // tally@ has no inbox, replies go to the owner
+      subject: isTally(list) ? 'Potvrď e-mail pre Tally' : 'Potvrď prihlásenie',
       text: [
         'Ahoj,',
         '',
@@ -154,10 +155,10 @@ async function subscribe(p, env) {
         '',
         `Odkaz platí ${PENDING_HOURS} hodín. Ak si sa neprihlásil ty, tento e-mail ignoruj a adresu zmažem.`,
         '',
-        'Jergušino',
+        isTally(list) ? TALLY.name : 'Jergušino',
         `${env.SITE}/sukromie/`,
       ].join('\n'),
-      html: mailShell(env, {
+      html: (isTally(list) ? tallyShell : mailShell)(env, {
         label: cfg.name,
         title: 'Potvrď prihlásenie.',
         text: `Niekto (dúfam, že ty) prihlásil túto adresu na: ${esc(cfg.what)}.`,
@@ -469,5 +470,37 @@ function mailShell(env, { label, title, text, cta, note, unsub }) {
 <p style="margin:0;font:500 18px/1.6 ${SANS};color:${C.soft}">${text}</p>${button}
 <div style="margin:44px 0 20px;border-top:1px solid ${C.line};font-size:0;line-height:0">&nbsp;</div>
 ${foot}
+</td></tr></table></td></tr></table></body></html>`;
+}
+
+// ── Tally mail: the look of tally.jergusino.com (warm paper, thin headline, red pill; dark mode follows the reader).
+// No web font: the site's Inter file has no ď ť ž, so Slovak words would mix two fonts. ──
+const T = { bg: '#f4f3f0', ink: '#1a1a1a', muted: '#66625a', line: '#e7e5e0', red: '#ff312e', btn: '#d8231f' };
+const INTER = "Inter,system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif";
+
+/** Same arguments as mailShell. The logo is drawn with cells and text because mail clients block SVG. */
+function tallyShell(env, { title, text, cta, note }) {
+  const eye = `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td width="44" height="28" align="center" valign="middle" style="width:44px;height:28px;background:#ffffff;border:1px solid #c9c7c2;border-radius:15px;padding:0">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td width="18" height="28" align="center" valign="middle" style="width:18px;height:28px;background:${T.red};border-radius:50%;padding:0"><div style="width:4px;height:14px;margin:0 auto;background:#000000;border-radius:2px;font-size:0;line-height:0">&nbsp;</div></td></tr></table></td></tr></table>`;
+  const button = cta ? `
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:32px 0 0"><tr><td bgcolor="${T.btn}" style="background:${T.btn};border-radius:999px"><a href="${cta.url}" style="display:inline-block;padding:14px 28px;font:500 16px/1.25 ${INTER};color:#ffffff;text-decoration:none">${esc(cta.text)}</a></td></tr></table>` : '';
+  return `<!doctype html>
+<html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">
+<title>${esc(title)}</title>
+<style>
+@media (max-width:480px){.ttl{font-size:40px !important}}
+@media (prefers-color-scheme:dark){.bg{background:#0d0d0d !important}.ink{color:#ededed !important}.mut{color:#9a9a9a !important}.ln{border-color:#2e2e2e !important}}
+</style></head>
+<body class="bg" style="margin:0;padding:0;background:${T.bg}">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0">${esc(title)}</div>
+<table role="presentation" class="bg" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${T.bg}"><tr><td align="center" style="padding:24px 20px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px"><tr><td align="left" style="padding:16px 0 32px">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td valign="middle" style="padding:0 10px 0 0">${eye}</td><td valign="middle" style="font:700 24px/28px ${INTER};letter-spacing:-0.02em"><a class="ink" href="${TALLY.site}/" style="color:${T.ink};text-decoration:none">Tally</a></td></tr></table>
+<h1 class="ttl ink" style="margin:56px 0 20px;font:400 52px/1.03 ${INTER};letter-spacing:-0.045em;color:${T.ink}">${esc(title)}</h1>
+<p class="mut" style="margin:0;font:400 18px/1.5 ${INTER};letter-spacing:-0.011em;color:${T.muted}">${text}</p>${button}
+<div class="ln" style="margin:48px 0 20px;border-top:1px solid ${T.line};font-size:0;line-height:0">&nbsp;</div>
+${note ? `<p class="mut" style="margin:0 0 10px;font:400 14px/1.5 ${INTER};color:${T.muted}">${note}</p>` : ''}
+<p style="margin:0;font:400 14px/1.5 ${INTER}"><a class="mut" href="${TALLY.site}/" style="color:${T.muted}">tally.jergusino.com</a></p>
 </td></tr></table></td></tr></table></body></html>`;
 }
